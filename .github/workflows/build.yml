@@ -1,0 +1,49 @@
+name: Build XHCIPreInit
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-26-intel
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Get MacKernelSDK
+        run: git clone --depth 1 https://github.com/acidanthera/MacKernelSDK.git
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcrun clang --version
+
+      - name: Build
+        run: make SDK=MacKernelSDK
+
+      - name: Check the kext
+        run: |
+          BIN=build/XHCIPreInit.kext/Contents/MacOS/XHCIPreInit
+          file "$BIN"
+          plutil -lint build/XHCIPreInit.kext/Contents/Info.plist
+          echo "--- imported symbols ---"
+          nm -u "$BIN" | c++filt
+          # A kext must not import these: the kernel does not export them.
+          if nm -u "$BIN" | grep -E '___cxa_atexit|___dso_handle'; then
+            echo "ERROR: kext imports __cxa_atexit/__dso_handle" >&2
+            exit 1
+          fi
+          echo "--- sections ---"
+          otool -l "$BIN" | grep -E 'sectname __mod_(init|term)_func' || true
+
+      - name: Zip
+        run: |
+          cd build
+          ditto -c -k --keepParent XHCIPreInit.kext ../XHCIPreInit.zip
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: XHCIPreInit
+          path: XHCIPreInit.zip
