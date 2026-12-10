@@ -1,10 +1,10 @@
-# Builds XHCIPreInit.kext with the command-line tools (no Xcode project).
+# Builds RyzenXHCIBootFix.kext with the command-line tools (no Xcode project).
 # Needs acidanthera/MacKernelSDK checked out next to this file:
 #   git clone --depth 1 https://github.com/acidanthera/MacKernelSDK.git
 
-NAME    := XHCIPreInit
+NAME    := RyzenXHCIBootFix
 SDK     ?= MacKernelSDK
-SRC     := XHCIPreInit
+SRC     := RyzenXHCIBootFix
 BUILD   := build
 KEXT    := $(BUILD)/$(NAME).kext
 TARGET  := -target x86_64-apple-macos10.15
