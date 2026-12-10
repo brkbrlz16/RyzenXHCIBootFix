@@ -1,4 +1,4 @@
-name: Build XHCIPreInit
+name: Build RyzenXHCIBootFix
 
 on:
   push:
@@ -24,9 +24,9 @@ jobs:
 
       - name: Check the kext
         run: |
-          BIN=build/XHCIPreInit.kext/Contents/MacOS/XHCIPreInit
+          BIN=build/RyzenXHCIBootFix.kext/Contents/MacOS/RyzenXHCIBootFix
           file "$BIN"
-          plutil -lint build/XHCIPreInit.kext/Contents/Info.plist
+          plutil -lint build/RyzenXHCIBootFix.kext/Contents/Info.plist
           echo "--- imported symbols ---"
           nm -u "$BIN" | c++filt
           # A kext must not import these: the kernel does not export them.
@@ -40,10 +40,10 @@ jobs:
       - name: Zip
         run: |
           cd build
-          ditto -c -k --keepParent XHCIPreInit.kext ../XHCIPreInit.zip
+          ditto -c -k --keepParent RyzenXHCIBootFix.kext ../RyzenXHCIBootFix.zip
 
       - name: Upload
         uses: actions/upload-artifact@v4
         with:
-          name: XHCIPreInit
-          path: XHCIPreInit.zip
+          name: RyzenXHCIBootFix
+          path: RyzenXHCIBootFix.zip
