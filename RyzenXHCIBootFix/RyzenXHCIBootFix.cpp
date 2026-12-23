@@ -2,23 +2,30 @@
 //  RyzenXHCIBootFix.cpp
 //  RyzenXHCIBootFix
 //
-//  For each matching AMD xHCI controller this runs once, at match time,
-//  before Apple's AppleUSBXHCIPCI:
-//    1. firmware -> OS ownership handoff (USB Legacy Support capability)
-//       and USB SMIs off, following the xHCI spec
-//    2. halt the controller (stops any transfer the firmware left running)
+//  For each matching AMD xHCI controller this runs at match time, before
+//  Apple's AppleUSBXHCIPCI:
+//    1. claim the controller for the OS (USB Legacy Support capability) and
+//       switch the firmware's USB SMIs off. This is done even if the firmware
+//       does not hold it: OpenCore's ReleaseUsbOwnership clears both owner
+//       bits, which leaves the controller with no owner at all.
+//    2. halt the controller (stops any transfer still running)
 //    3. switch PCI bus mastering off, so the controller cannot write to
 //       memory macOS now owns
 //    4. reset it (HCRST) and wait until it reports ready (CNR clear)
 //    5. clear leftover status bits on the controller and on every port
-//    6. return nullptr from probe(), so Apple's driver attaches normally;
+//    6. check that the OS still owns the controller, claim it again if not,
+//       and make sure the SMIs are still off
+//    7. return nullptr from probe(), so Apple's driver attaches normally;
 //       it turns bus mastering back on itself
+//
+//  If a USB host controller driver is already attached, nothing is touched.
 //
 //  Boot-arg:
 //    -ryzenxhcioff   do nothing at all (safety switch)
 //
 //  Results are published on the controller's PCI node in ioreg as the
-//  "RyzenXHCIBootFix" dictionary.
+//  "RyzenXHCIBootFix" dictionary: the latest run at the top level, "Runs" as
+//  a counter, and the first run under "First run" if there was more than one.
 //
 //  Copyright (c) 2026 brkbrlz16. MIT License, see LICENSE.
 //
@@ -32,10 +39,16 @@
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSIterator.h>
+#include <libkern/libkern.h>
+#include <kern/clock.h>
 #include <pexpert/pexpert.h>
 
 #define super IOService
 OSDefineMetaClassAndStructors(RyzenXHCIBootFix, IOService)
+
+static const char *const kVersion  = "1.3.0";
+static const char *const kPropName = "RyzenXHCIBootFix";
 
 // ---------------------------------------------------------------------------
 // xHCI register layout (xHCI spec 1.2)
@@ -121,8 +134,8 @@ static bool waitFor(volatile uint8_t *base, uint32_t off, uint32_t mask,
 // ioreg result helpers
 // ---------------------------------------------------------------------------
 
-static void putNum(OSDictionary *d, const char *key, uint64_t val, uint32_t bits = 32) {
-    OSNumber *n = OSNumber::withNumber(val, bits);
+static void putNum(OSDictionary *d, const char *key, uint64_t val) {
+    OSNumber *n = OSNumber::withNumber(val, 64);
     if (n) {
         d->setObject(key, n);
         n->release();
@@ -141,6 +154,111 @@ static void putStr(OSDictionary *d, const char *key, const char *val) {
     }
 }
 
+// Registers go out as hex text. ioreg shows 32-bit numbers with the top bit
+// set as huge sign-extended decimals.
+static void putHex(OSDictionary *d, const char *key, uint32_t val) {
+    char buf[16];
+    snprintf(buf, sizeof(buf), "0x%08x", val);
+    putStr(d, key, buf);
+}
+
+static uint64_t uptimeUs() {
+    uint64_t abs = 0, ns = 0;
+    clock_get_uptime(&abs);
+    absolutetime_to_nanoseconds(abs, &ns);
+    return ns / 1000;
+}
+
+// Publishes this run on the PCI node. Never loses the first run: macOS can
+// match a device more than once, and the first report is the one that shows
+// the state the firmware or bootloader left behind.
+static void publish(IOPCIDevice *pci, OSDictionary *res, const char *result) {
+    putStr(res, "Result", result);
+
+    uint64_t runs = 1;
+    OSObject *oldObj = pci->copyProperty(kPropName);
+    OSDictionary *old = OSDynamicCast(OSDictionary, oldObj);
+    if (old) {
+        OSNumber *n = OSDynamicCast(OSNumber, old->getObject("Runs"));
+        runs = (n ? n->unsigned64BitValue() : 1) + 1;
+        OSDictionary *first = OSDynamicCast(OSDictionary, old->getObject("First run"));
+        res->setObject("First run", first ? first : old);
+    }
+    if (oldObj)
+        oldObj->release();
+
+    putNum(res, "Runs", runs);
+    pci->setProperty(kPropName, res);
+}
+
+// ---------------------------------------------------------------------------
+// Ownership (USB Legacy Support capability)
+// ---------------------------------------------------------------------------
+
+// Returns the offset of USBLEGSUP from BAR0, or 0 if there is none.
+static uint32_t findLegacyCap(volatile uint8_t *base, uint64_t barLen) {
+    uint32_t off = ((rd32(base, kHccParams1) >> 16) & 0xFFFF) << 2;
+    for (int guard = 0; off != 0 && off + 8 <= barLen && guard < 64; guard++) {
+        uint32_t v = rd32(base, off);
+        if (v == 0xFFFFFFFFu)
+            break;
+        if ((v & 0xFF) == kExtCapLegacy)
+            return off;
+        uint32_t next = (v >> 8) & 0xFF;
+        if (next == 0)
+            break;
+        off += next << 2;
+    }
+    return 0;
+}
+
+static inline bool osOwnsIt(uint32_t legsup) {
+    return (legsup & (kLegBiosOwned | kLegOsOwned)) == kLegOsOwned;
+}
+
+// Makes the OS the only owner. Returns false if the firmware did not let go
+// in time; ownership is then taken anyway, like Linux does.
+static bool claimOwnership(volatile uint8_t *base, uint32_t off, uint32_t *elapsedUs) {
+    *elapsedUs = 0;
+    uint32_t v = rd32(base, off);
+    if (osOwnsIt(v))
+        return true;
+
+    wr32(base, off, v | kLegOsOwned);
+    if (waitFor(base, off, kLegBiosOwned | kLegOsOwned, kLegOsOwned,
+                kHandoffTimeout, elapsedUs))
+        return true;
+
+    v = rd32(base, off);
+    if (v != 0xFFFFFFFFu)
+        wr32(base, off, (v & ~kLegBiosOwned) | kLegOsOwned);
+    return false;
+}
+
+// Clears every SMI enable and the three SMI status bits.
+static void disableSmis(volatile uint8_t *base, uint32_t off) {
+    uint32_t ctl = rd32(base, off + 4);
+    if (ctl != 0xFFFFFFFFu)
+        wr32(base, off + 4, (ctl & kLegCtlKeep) | kLegCtlEvents);
+}
+
+// True if a USB host controller driver (Apple's, or any other built on the
+// same class) already sits on this PCI device.
+static bool hasHostDriver(IOPCIDevice *pci) {
+    bool found = false;
+    OSIterator *it = pci->getClientIterator();
+    if (it) {
+        while (OSObject *o = it->getNextObject()) {
+            if (o->metaCast("AppleUSBHostController")) {
+                found = true;
+                break;
+            }
+        }
+        it->release();
+    }
+    return found;
+}
+
 // ---------------------------------------------------------------------------
 // probe
 // ---------------------------------------------------------------------------
@@ -150,16 +268,17 @@ IOService *RyzenXHCIBootFix::probe(IOService *provider, SInt32 *score) {
     if (!pci)
         return nullptr;
 
-    OSDictionary *res = OSDictionary::withCapacity(24);
+    OSDictionary *res = OSDictionary::withCapacity(32);
     if (!res)
         return nullptr;
 
-    putStr(res, "Version", "1.2.0");
+    uint64_t startUs = uptimeUs();
+    putStr(res, "Version", kVersion);
+    putNum(res, "Uptime us", startUs);
 
     char arg[8];
     if (PE_parse_boot_argn("-ryzenxhcioff", arg, sizeof(arg))) {
-        putStr(res, "Result", "skipped (-ryzenxhcioff)");
-        pci->setProperty("RyzenXHCIBootFix", res);
+        publish(pci, res, "skipped (-ryzenxhcioff)");
         res->release();
         return nullptr;
     }
@@ -168,24 +287,30 @@ IOService *RyzenXHCIBootFix::probe(IOService *provider, SInt32 *score) {
     // to the personality.
     UInt16 vendor = pci->configRead16(kIOPCIConfigVendorID);
     UInt16 device = pci->configRead16(kIOPCIConfigDeviceID);
-    putNum(res, "PCI ID", (static_cast<uint32_t>(device) << 16) | vendor);
+    char id[16];
+    snprintf(id, sizeof(id), "%04x:%04x", vendor, device);
+    putStr(res, "PCI ID", id);
     if (vendor != 0x1022) {
-        putStr(res, "Result", "skipped (not AMD)");
-        pci->setProperty("RyzenXHCIBootFix", res);
+        publish(pci, res, "skipped (not AMD)");
+        res->release();
+        return nullptr;
+    }
+
+    // Never reset a controller under a driver that is already using it.
+    if (hasHostDriver(pci)) {
+        publish(pci, res, "skipped (driver already attached)");
         res->release();
         return nullptr;
     }
 
     UInt16 pciCmdBefore = pci->configRead16(kIOPCIConfigCommand);
-    putNum(res, "PCI COMMAND before", pciCmdBefore, 16);
-    putBool(res, "Bus master before", (pciCmdBefore & kIOPCICommandBusMaster) != 0);
+    putHex(res, "PCI COMMAND before", pciCmdBefore);
 
     pci->setMemoryEnable(true);
 
     IOMemoryMap *map = pci->mapDeviceMemoryWithIndex(0, kIOMapInhibitCache);
     if (!map) {
-        putStr(res, "Result", "failed (cannot map BAR0)");
-        pci->setProperty("RyzenXHCIBootFix", res);
+        publish(pci, res, "failed (cannot map BAR0)");
         res->release();
         return nullptr;
     }
@@ -195,8 +320,7 @@ IOService *RyzenXHCIBootFix::probe(IOService *provider, SInt32 *score) {
 
     uint32_t cap0 = rd32(base, kCapLength);
     if (cap0 == 0xFFFFFFFFu) {
-        putStr(res, "Result", "failed (registers read all ones)");
-        pci->setProperty("RyzenXHCIBootFix", res);
+        publish(pci, res, "failed (registers read all ones)");
         res->release();
         map->release();
         return nullptr;
@@ -204,59 +328,39 @@ IOService *RyzenXHCIBootFix::probe(IOService *provider, SInt32 *score) {
 
     uint32_t capLen   = cap0 & 0xFF;
     uint32_t maxPorts = (rd32(base, kHcsParams1) >> 24) & 0xFF;
-    uint32_t xecp     = ((rd32(base, kHccParams1) >> 16) & 0xFFFF) << 2;
     volatile uint8_t *op = base + capLen;
 
-    putNum(res, "MaxPorts", maxPorts, 8);
+    putNum(res, "MaxPorts", maxPorts);
 
-    // --- 1. firmware -> OS handoff, SMIs off -------------------------------
-    bool legacyFound = false;
-    uint32_t off = xecp;
-    for (int guard = 0; off != 0 && off + 8 <= barLen && guard < 64; guard++) {
-        uint32_t v = rd32(base, off);
-        if (v == 0xFFFFFFFFu)
-            break;
-        if ((v & 0xFF) == kExtCapLegacy) {
-            legacyFound = true;
-            bool biosOwned = (v & kLegBiosOwned) != 0;
-            putBool(res, "Legacy BIOS owned before", biosOwned);
-
-            bool handoffOk = true;
-            uint32_t t = 0;
-            if (biosOwned) {
-                wr32(base, off, v | kLegOsOwned);
-                handoffOk = waitFor(base, off, kLegBiosOwned, 0, kHandoffTimeout, &t);
-                if (!handoffOk) {
-                    // Firmware did not let go: take it anyway, like Linux.
-                    uint32_t cur = rd32(base, off);
-                    wr32(base, off, (cur & ~kLegBiosOwned) | kLegOsOwned);
-                }
-            }
-            putBool(res, "Legacy handoff OK", handoffOk);
-            putNum(res, "Legacy handoff us", t);
-
-            uint32_t ctl = rd32(base, off + 4);
-            putNum(res, "Legacy CTLSTS before", ctl);
-            wr32(base, off + 4, (ctl & kLegCtlKeep) | kLegCtlEvents);
-            putNum(res, "Legacy CTLSTS after", rd32(base, off + 4));
-            break;
-        }
-        uint32_t next = (v >> 8) & 0xFF;
-        if (next == 0)
-            break;
-        off += next << 2;
-    }
-    putBool(res, "Legacy capability found", legacyFound);
-
-    // --- 2. halt ------------------------------------------------------------
+    // State as found, read before anything is changed.
     uint32_t cmd = rd32(op, kUsbCmd);
     uint32_t sts = rd32(op, kUsbSts);
-    putNum(res, "USBCMD before", cmd);
-    putNum(res, "USBSTS before", sts);
-    // Key diagnostic: was the firmware's USB driver still running the
-    // controller (and so still doing DMA) when macOS took over?
+    putHex(res, "USBCMD before", cmd);
+    putHex(res, "USBSTS before", sts);
     putBool(res, "Was running", (cmd & kCmdRun) != 0);
 
+    // --- 1. claim ownership, SMIs off ---------------------------------------
+    uint32_t leg = findLegacyCap(base, barLen);
+    putBool(res, "Legacy capability found", leg != 0);
+    if (leg) {
+        uint32_t v = rd32(base, leg);
+        putHex(res, "Legacy SUP before", v);
+        putHex(res, "Legacy CTLSTS before", rd32(base, leg + 4));
+        putStr(res, "Owner before",
+               (v & kLegBiosOwned) ? ((v & kLegOsOwned) ? "both" : "BIOS")
+                                   : ((v & kLegOsOwned) ? "OS" : "none"));
+
+        uint32_t t = 0;
+        putBool(res, "Legacy handoff OK", claimOwnership(base, leg, &t));
+        putNum(res, "Legacy handoff us", t);
+        disableSmis(base, leg);
+        putHex(res, "Legacy SUP claimed", rd32(base, leg));
+    }
+
+    // --- 2. halt ------------------------------------------------------------
+    // Read again: the firmware may have stopped the controller on handoff.
+    cmd = rd32(op, kUsbCmd);
+    sts = rd32(op, kUsbSts);
     bool halted = (sts & kStsHalted) != 0;
     uint32_t haltUs = 0;
     if (!halted) {
@@ -266,14 +370,14 @@ IOService *RyzenXHCIBootFix::probe(IOService *provider, SInt32 *score) {
     putBool(res, "Halted", halted);
     putNum(res, "Halt us", haltUs);
 
-    // --- 3. bus mastering off -------------------------------------------------
+    // --- 3. bus mastering off -----------------------------------------------
     // Done after the halt so the controller could finish cleanly, and even
     // if the halt timed out, so DMA stops either way. Other bits are kept;
     // memory space stays on for the register accesses below.
     UInt16 pciCmd = pci->configRead16(kIOPCIConfigCommand);
     pci->configWrite16(kIOPCIConfigCommand,
                        static_cast<UInt16>((pciCmd & ~kIOPCICommandBusMaster) | kIOPCICommandMemorySpace));
-    putNum(res, "PCI COMMAND after", pci->configRead16(kIOPCIConfigCommand), 16);
+    putHex(res, "PCI COMMAND after", pci->configRead16(kIOPCIConfigCommand));
 
     // --- 4. reset -----------------------------------------------------------
     // Only reset a halted controller (the spec forbids HCRST while running).
@@ -287,10 +391,10 @@ IOService *RyzenXHCIBootFix::probe(IOService *provider, SInt32 *score) {
                   waitFor(op, kUsbSts, kStsCNR, 0, kResetTimeout, &readyUs);
     }
     putBool(res, "Reset OK", resetOk);
-    putNum(res, "Reset us", resetUs + 2000);
+    putNum(res, "Reset us", resetUs + (halted ? 2000 : 0));
     putNum(res, "Ready us", readyUs);
 
-    // --- 5. clear leftover status ------------------------------------------
+    // --- 5. clear leftover status -------------------------------------------
     uint32_t portsCleared = 0;
     if (resetOk) {
         wr32(op, kUsbSts, kStsClearable);
@@ -310,13 +414,41 @@ IOService *RyzenXHCIBootFix::probe(IOService *provider, SInt32 *score) {
             }
         }
     }
-    putNum(res, "Ports with changes cleared", portsCleared, 8);
+    putNum(res, "Ports with changes cleared", portsCleared);
 
-    putNum(res, "USBCMD after", rd32(op, kUsbCmd));
-    putNum(res, "USBSTS after", rd32(op, kUsbSts));
-    putStr(res, "Result", resetOk ? "done" : (halted ? "reset timed out" : "halt timed out"));
+    // --- 6. is it still ours? -----------------------------------------------
+    // Apple's driver gives up on the controller if it cannot get ownership,
+    // so hand it over with the OS as the only owner.
+    bool owned = true;
+    if (leg) {
+        uint32_t v = rd32(base, leg);
+        putHex(res, "Legacy SUP after reset", v);
+        putHex(res, "Legacy CTLSTS after reset", rd32(base, leg + 4));
 
-    pci->setProperty("RyzenXHCIBootFix", res);
+        bool lost = !osOwnsIt(v);
+        putBool(res, "Ownership lost in reset", lost);
+        if (lost) {
+            uint32_t t = 0;
+            claimOwnership(base, leg, &t);
+            putNum(res, "Reclaim us", t);
+        }
+        disableSmis(base, leg);
+
+        v = rd32(base, leg);
+        owned = osOwnsIt(v);
+        putHex(res, "Legacy SUP final", v);
+        putHex(res, "Legacy CTLSTS final", rd32(base, leg + 4));
+    }
+    putBool(res, "OS owns it", owned);
+
+    putHex(res, "USBCMD after", rd32(op, kUsbCmd));
+    putHex(res, "USBSTS after", rd32(op, kUsbSts));
+    putNum(res, "Took us", uptimeUs() - startUs);
+
+    publish(pci, res, !halted ? "halt timed out"
+                    : !resetOk ? "reset timed out"
+                    : !owned   ? "done, but not owned"
+                               : "done");
     res->release();
     map->release();
 

@@ -37,20 +37,30 @@ why USB maps seemed to matter: they change timing, not the cause.
 We can't see inside Apple's driver, so this is the most likely explanation
 rather than a proven one. Closing exactly this window made the freezes stop.
 
+`ReleaseUsbOwnership` can also leave a controller with **no owner at all**: it
+clears the firmware's and the operating system's ownership bits when it is
+done. Nothing then marks the controller as belonging to macOS. Since 1.3.0 this
+kext claims it in that case too (see *Known issues*).
+
 ## What it does
 
 For each matching controller, once, before `AppleUSBXHCIPCI` attaches:
 
-1. Takes ownership from the firmware (USB Legacy Support handoff) and turns
-   the firmware's USB SMIs off. If the firmware doesn't let go within 1 s, it
-   takes ownership anyway.
-2. Halts the controller, stopping anything the firmware left running.
+1. Claims the controller for macOS (USB Legacy Support handoff) and turns the
+   firmware's USB SMIs off. It does this even if the firmware doesn't hold the
+   controller. If the firmware doesn't let go within 1 s, it takes ownership
+   anyway.
+2. Halts the controller, stopping anything still running.
 3. Switches PCI bus mastering off, so the controller can't write to memory
    macOS now owns.
 4. Resets the controller (HCRST) and waits until it reports ready.
 5. Clears leftover status bits on the controller and on every port.
-6. Steps aside. Apple's driver attaches as usual and turns bus mastering back
+6. Checks that macOS still owns the controller, claims it again if not, and
+   makes sure the SMIs are still off.
+7. Steps aside. Apple's driver attaches as usual and turns bus mastering back
    on itself.
+
+If a USB host controller driver is already attached, the kext does nothing.
 
 It touches only the matching USB controllers. Anything that isn't an AMD
 device is skipped, even if its ID is added to the list.
@@ -71,11 +81,13 @@ Before:
 
 After:
 
-- No freeze in any boot so far, including that BIOS sequence.
+- No boot freeze so far in about two weeks of daily use, including that BIOS
+  sequence.
+- One other failure with 1.2.0: a boot where `XHC1` had no ports (see *Known
+  issues*).
 - No problems across sleep/wake cycles.
 - Both controllers report `Result = done` and `Reset OK = Yes`.
-- Several boots showed the firmware still owning a controller (`Legacy BIOS
-  owned before = Yes`); the kext took it over.
+- Several boots showed the firmware still owning a controller; the kext took it over.
 
 Conclusions:
 
@@ -83,6 +95,26 @@ Conclusions:
   controllers was.
 - The fix belongs **before** Apple's driver. Patching the map or ACPI can't
   reach it.
+
+## Known issues
+
+**1.2.0: a controller can come up without its driver (seen once).** After a
+restart, `XHC1` had no ports, although the kext reported `done`. Apple's driver
+had logged:
+
+```
+XHC1: AppleUSBXHCI::start: unable to obtain controller ownership from BIOS
+```
+
+The kext had found the controller running and not owned by the firmware. 1.2.0
+claimed ownership only if the firmware held it, so it reset the controller but
+never marked it as owned by macOS. 1.3.0 always claims it and checks again
+after the reset. The failure is rare and its trigger isn't known, so this is
+the likely fix, not a proven one.
+
+If it ever happens, a full shutdown brings the ports back. Please open an issue
+with the output of the commands under *Checking it worked*, taken **before**
+you shut down.
 
 ## Supported controllers
 
@@ -152,10 +184,20 @@ ioreg -lw0 -r -n XHC0 -d 1 | grep -A1 RyzenXHCIBootFix
 ioreg -lw0 -r -n XHC1 -d 1 | grep -A1 RyzenXHCIBootFix
 ```
 
-- `Result` should be `done`, and `Reset OK` should be `Yes`.
-- `Legacy BIOS owned before = Yes` means the firmware still owned that
-  controller when macOS took over. That's the case this kext exists for.
-- `Was running = Yes` means the firmware left the controller running.
+- `Result` should be `done`, and `OS owns it` should be `Yes`.
+- `Owner before` is who held the controller when macOS took over: `BIOS`,
+  `none` (released by OpenCore), `OS` or `both`.
+- `Was running = Yes` means something had left the controller running.
+- `Ownership lost in reset = Yes` means the firmware took it back during the
+  reset and the kext claimed it again.
+- `Runs` counts how often the kext ran on this controller since boot. If it's
+  more than 1, the first report is kept under `First run`.
+
+If a controller has no ports, also check Apple's driver:
+
+```
+log show --last boot --predicate 'process == "kernel" AND eventMessage CONTAINS "AppleUSBXHCI::start"'
+```
 
 ## Building
 
@@ -171,6 +213,10 @@ make
 
 ## Changelog
 
+- **1.3.0**: Always claims ownership, also when nobody holds the controller,
+  and checks it again after the reset. Leaves controllers alone if a driver is
+  already attached. The report now has the raw ownership registers, a run
+  counter, timestamps and the first run; registers are shown in hex.
 - **1.2.0**: Renamed from XHCIPreInit. Added Raven Ridge/Picasso and
   Dali/Pollock IDs. Removed the comparison test mode; the safety switch is
   now `-ryzenxhcioff`.
