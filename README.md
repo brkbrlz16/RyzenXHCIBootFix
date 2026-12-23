@@ -187,8 +187,8 @@ ioreg -lw0 -r -n XHC1 -d 1 | grep -A1 RyzenXHCIBootFix
 - `Result` should be `done`, and `OS owns it` should be `Yes`.
 - `Owner before` is who held the controller when macOS took over: `BIOS`,
   `none` (released by OpenCore), `OS` or `both`.
-- `Was running = Yes` means something had left the controller running.
-- `Ownership lost in reset = Yes` means the firmware took it back during the
+- `Was running` is read before the handover. `Yes` is normal when `Owner
+  before` is `BIOS`. `Yes` with `none` is the case that failed in 1.2.0.- `Ownership lost in reset = Yes` means the firmware took it back during the
   reset and the kext claimed it again.
 - `Runs` counts how often the kext ran on this controller since boot. If it's
   more than 1, the first report is kept under `First run`.
