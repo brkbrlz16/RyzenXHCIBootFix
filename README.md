@@ -87,7 +87,11 @@ After:
   issues*).
 - No problems across sleep/wake cycles.
 - Both controllers report `Result = done` and `Reset OK = Yes`.
-- Several boots showed the firmware still owning a controller; the kext took it over.
+- Several boots showed the firmware still owning a controller; the kext took
+  it over.
+- With the kext turned off again (`-ryzenxhcioff`), 6 to 7 boots in a row
+  failed, also with the USB map disabled. With it back on, the next boot
+  worked.
 
 Conclusions:
 
@@ -175,6 +179,10 @@ Add it to `Kernel → Add`. Load order doesn't matter, and it doesn't need Lilu.
 
 Add `-ryzenxhcioff` to `boot-args` to make the kext do nothing at all.
 
+**On a machine that needs this kext, macOS may not boot with this set.** On the
+test laptop it failed 6 to 7 times in a row. Keep a bootable USB stick ready,
+so you can remove it again.
+
 ## Checking it worked
 
 Each controller's PCI node in ioreg gets a `RyzenXHCIBootFix` dictionary:
@@ -188,7 +196,8 @@ ioreg -lw0 -r -n XHC1 -d 1 | grep -A1 RyzenXHCIBootFix
 - `Owner before` is who held the controller when macOS took over: `BIOS`,
   `none` (released by OpenCore), `OS` or `both`.
 - `Was running` is read before the handover. `Yes` is normal when `Owner
-  before` is `BIOS`. `Yes` with `none` is the case that failed in 1.2.0.- `Ownership lost in reset = Yes` means the firmware took it back during the
+  before` is `BIOS`. `Yes` with `none` is the case that failed in 1.2.0.
+- `Ownership lost in reset = Yes` means the firmware took it back during the
   reset and the kext claimed it again.
 - `Runs` counts how often the kext ran on this controller since boot. If it's
   more than 1, the first report is kept under `First run`.
